@@ -5,7 +5,6 @@ status: shorn
 type: task
 priority: 3
 created: '2026-11-21T16:38:51Z'
-updated: '2026-11-21T19:59:06Z'
 parent: yak-2107
 ---
 
