@@ -113,8 +113,10 @@ key <name>     press one key: a char, or a name (Enter, Esc, Tab, BackTab,
                Space, Backspace, Up/Down/Left/Right, Home, End, PageUp,
                PageDown, Delete). Prefix `C-` for Ctrl (e.g. C-c).
 type <text>    type each character of the rest of the line verbatim.
-click <c> <r>  a left click at column c, row r (0-based); dclick, two.
-scroll up|down <c> <r>  one wheel notch over that cell.
+click <c> <r>  a left click (button down, then up) at column c, row r (0-based);
+               dclick, two of them.
+drag <c1> <r1> <c2> <r2>  press at the first cell, drag to the second, release.
+scroll up|down|left|right <c> <r> [n]  n wheel notches (default 1) over that cell.
 snapshot       re-emit the current frame.
 resize <w> <h> change the terminal size.
 wait <ms>      let time pass, then re-emit (see below).
@@ -210,8 +212,9 @@ provenance are in `assets/fonts/`.
 
 ### Mouse (`HeadlessApp::handle_mouse`, `toque::hits`)
 
-`click`, `dclick` and `scroll` reach the app's `handle_mouse` as the crossterm events a terminal
-would send. `hits::HitMap<K>` is the pattern for answering them without recomputing layout:
+`click`, `dclick`, `drag` and `scroll` reach the app's `handle_mouse` as the crossterm events a
+terminal would send: a click is `Down(Left)` then `Up(Left)`, a drag adds a `Drag(Left)` to the
+second cell, and each wheel notch is one `ScrollUp`/`ScrollDown`/`ScrollLeft`/`ScrollRight`. `hits::HitMap<K>` is the pattern for answering them without recomputing layout:
 render clears it and records each rect it drew with a key (`record`, or `record_rows` for a
 scrolled list), and the handler asks `at(column, row)` what was there.
 

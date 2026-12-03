@@ -44,8 +44,10 @@
 //!                  BackTab, Space, Backspace, Up/Down/Left/Right, Home, End,
 //!                  PageUp, PageDown, Delete). Prefix `C-` for Ctrl (e.g. C-c).
 //!   type <text>    type each character of the rest of the line verbatim.
-//!   click <c> <r>  a left click at column c, row r (0-based); dclick, two of them.
-//!   scroll up|down <c> <r>  one wheel notch over that cell.
+//!   click <c> <r>  a left click (button down, then up) at column c, row r (0-based);
+//!                  `dclick`, two of them.
+//!   drag <c1> <r1> <c2> <r2>  press at the first cell, drag to the second, release.
+//!   scroll up|down|left|right <c> <r> [n]  n wheel notches (default 1) over that cell.
 //!   snapshot       re-emit the current frame.
 //!   resize <w> <h> change the terminal size.
 //!   wait <ms>      let time pass (see [`HeadlessApp::wait`]), then re-emit.
@@ -124,7 +126,7 @@ pub trait HeadlessApp {
         String::new()
     }
 
-    /// Apply one mouse event (the `click`, `dclick` and `scroll` actions). Default: ignored.
+    /// Apply one mouse event (the `click`, `dclick`, `drag` and `scroll` actions). Default: ignored.
     fn handle_mouse(&mut self, _event: MouseEvent) {}
 
     /// Whether the driver loop should stop after the last key. Default: never.
@@ -304,35 +306,20 @@ impl<A: HeadlessApp> Session<A> {
                 }
             }
         }
-        for (verb, kinds) in [
-            ("click ", &[MouseEventKind::Down(MouseButton::Left)][..]),
-            (
-                "dclick ",
-                &[
-                    MouseEventKind::Down(MouseButton::Left),
-                    MouseEventKind::Down(MouseButton::Left),
-                ][..],
-            ),
-            ("scroll up ", &[MouseEventKind::ScrollUp][..]),
-            ("scroll down ", &[MouseEventKind::ScrollDown][..]),
-        ] {
-            if let Some(rest) = line.strip_prefix(verb) {
-                let mut it = rest.split_whitespace().map(str::parse::<u16>);
-                let (Some(Ok(column)), Some(Ok(row))) = (it.next(), it.next()) else {
-                    writeln!(out, "! {}takes a column and a row: {line}", verb)?;
+        if let Some(events) = mouse_events(line) {
+            match events {
+                Ok(events) => {
+                    for event in events {
+                        self.app.handle_mouse(event);
+                    }
+                    self.emit(out)?;
+                    return Ok(!self.app.should_quit());
+                }
+                Err(usage) => {
+                    writeln!(out, "! {usage}: {line}")?;
                     out.flush()?;
                     return Ok(true);
-                };
-                for kind in kinds {
-                    self.app.handle_mouse(MouseEvent {
-                        kind: *kind,
-                        column,
-                        row,
-                        modifiers: KeyModifiers::NONE,
-                    });
                 }
-                self.emit(out)?;
-                return Ok(!self.app.should_quit());
             }
         }
         if let Some(path) = line
@@ -381,9 +368,67 @@ impl<A: HeadlessApp> Session<A> {
     }
 }
 
+/// The crossterm events a mouse action stands for, as a terminal would send them: `None` when
+/// `line` is not a mouse action, `Err(usage)` when it is one with arguments that do not parse.
+fn mouse_events(line: &str) -> Option<Result<Vec<MouseEvent>, String>> {
+    let (verb, rest) = line.split_once(' ')?;
+    let mut words = rest.split_whitespace();
+    // `scroll`'s direction comes first, then the cell, then a count of notches.
+    let direction = match (verb, words.next()) {
+        ("scroll", Some("up")) => Some(MouseEventKind::ScrollUp),
+        ("scroll", Some("down")) => Some(MouseEventKind::ScrollDown),
+        ("scroll", Some("left")) => Some(MouseEventKind::ScrollLeft),
+        ("scroll", Some("right")) => Some(MouseEventKind::ScrollRight),
+        ("scroll", _) => return Some(Err("scroll takes up|down|left|right".into())),
+        _ => None,
+    };
+    let words: Vec<&str> = if verb == "scroll" {
+        words.collect()
+    } else {
+        rest.split_whitespace().collect()
+    };
+    let at = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let left = MouseButton::Left;
+    let number = |w: &str| w.parse::<u16>().ok();
+    let cells: Option<Vec<u16>> = words.iter().map(|w| number(w)).collect();
+    Some(match (verb, cells.as_deref()) {
+        ("click", Some(&[c, r])) => Ok(vec![
+            at(MouseEventKind::Down(left), c, r),
+            at(MouseEventKind::Up(left), c, r),
+        ]),
+        ("dclick", Some(&[c, r])) => Ok([(c, r); 2]
+            .into_iter()
+            .flat_map(|(c, r)| {
+                [
+                    at(MouseEventKind::Down(left), c, r),
+                    at(MouseEventKind::Up(left), c, r),
+                ]
+            })
+            .collect()),
+        ("drag", Some(&[c1, r1, c2, r2])) => Ok(vec![
+            at(MouseEventKind::Down(left), c1, r1),
+            at(MouseEventKind::Drag(left), c2, r2),
+            at(MouseEventKind::Up(left), c2, r2),
+        ]),
+        ("scroll", Some(&[c, r])) => Ok(vec![at(direction?, c, r)]),
+        ("scroll", Some(&[c, r, n])) => Ok(vec![at(direction?, c, r); usize::from(n)]),
+        ("click" | "dclick", _) => Err(format!("{verb} takes a column and a row")),
+        ("drag", _) => Err("drag takes a column and a row, twice".into()),
+        ("scroll", _) => {
+            Err("scroll takes a direction, a column and a row, and optionally a count".into())
+        }
+        _ => return None,
+    })
+}
+
 /// The protocol's actions, as the reply to an unknown one lists them.
-const ACTIONS: &str = "key, type, click <col> <row>, dclick <col> <row>, scroll up|down <col> <row>, \
-     snapshot, resize, wait, svg <path>, png <path>, quit";
+const ACTIONS: &str = "key, type, click <col> <row>, dclick <col> <row>, drag <col> <row> <col> <row>, \
+     scroll up|down|left|right <col> <row> [n], snapshot, resize, wait, svg <path>, png <path>, quit";
 
 #[cfg(feature = "png")]
 fn png_of(svg: &str) -> Option<Vec<u8>> {
@@ -617,6 +662,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every mouse event the app sees, as `kind@column,row`.
+    fn mouse_log(script: &[&str]) -> (Vec<String>, String) {
+        let mut s = Session::new(
+            Recorder::default(),
+            DriverOpts {
+                width: 20,
+                height: 3,
+                diff: false,
+            },
+        );
+        let mut out: Vec<u8> = Vec::new();
+        for line in script {
+            s.step(line, &mut out).unwrap();
+        }
+        (s.app().log.clone(), String::from_utf8(out).unwrap())
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        log: Vec<String>,
+    }
+
+    impl HeadlessApp for Recorder {
+        fn render(&self, _f: &mut Frame) {}
+        fn handle_key(&mut self, _k: KeyEvent) {}
+        fn handle_mouse(&mut self, e: MouseEvent) {
+            self.log
+                .push(format!("{:?}@{},{}", e.kind, e.column, e.row));
+        }
+    }
+
     #[test]
     fn click_and_dclick_reach_the_app_at_their_cell() {
         let mut s = session(false);
@@ -630,6 +706,69 @@ mod tests {
         s.step("click x", &mut out).unwrap();
         let said = String::from_utf8(out).unwrap();
         assert!(said.contains("! click takes a column and a row"), "{said}");
+    }
+
+    #[test]
+    fn a_click_is_a_press_then_a_release_as_a_terminal_sends_it() {
+        let (log, _) = mouse_log(&["click 5 2", "dclick 1 0"]);
+        assert_eq!(
+            log,
+            [
+                "Down(Left)@5,2",
+                "Up(Left)@5,2",
+                "Down(Left)@1,0",
+                "Up(Left)@1,0",
+                "Down(Left)@1,0",
+                "Up(Left)@1,0",
+            ]
+        );
+    }
+
+    #[test]
+    fn drag_presses_moves_and_releases() {
+        let (log, _) = mouse_log(&["drag 1 0 8 2"]);
+        assert_eq!(log, ["Down(Left)@1,0", "Drag(Left)@8,2", "Up(Left)@8,2"]);
+    }
+
+    #[test]
+    fn scroll_takes_a_direction_and_a_count_of_notches() {
+        let (log, _) = mouse_log(&["scroll up 3 4", "scroll down 3 4 3", "scroll right 0 0"]);
+        assert_eq!(
+            log,
+            [
+                "ScrollUp@3,4",
+                "ScrollDown@3,4",
+                "ScrollDown@3,4",
+                "ScrollDown@3,4",
+                "ScrollRight@0,0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_mouse_action_says_what_it_takes_and_sends_nothing() {
+        let (log, said) = mouse_log(&[
+            "click 1",
+            "drag 1 2 3",
+            "scroll sideways 1 1",
+            "scroll up 1",
+            "wheel 1 1 up",
+        ]);
+        assert!(log.is_empty(), "{log:?}");
+        assert!(
+            said.contains("! click takes a column and a row: click 1"),
+            "{said}"
+        );
+        assert!(
+            said.contains("! drag takes a column and a row, twice"),
+            "{said}"
+        );
+        assert!(said.contains("! scroll takes up|down|left|right"), "{said}");
+        assert!(
+            said.contains("! scroll takes a direction, a column and a row"),
+            "{said}"
+        );
+        assert!(said.contains("! unknown action: wheel 1 1 up"), "{said}");
     }
 
     #[test]
